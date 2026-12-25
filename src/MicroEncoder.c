@@ -1,135 +1,94 @@
 #include "MicroEncoder.h"
 
-#if MICROENCODER_USE_MEM
-MicroEncoder_Status_t MicroEncoder_Init(MicroEncoder_Handle_t *Handle, MicroEncoder_Conf_t *conf)
+static const int8_t s_table[16] = {
+     0, +1, -1,  0,
+    -1,  0,  0, +1,
+    +1,  0,  0, -1,
+     0, -1, +1,  0
+};
+
+static bool conf_valid(const MicroEncoder_Conf_t *conf)
 {
-    if (Handle == NULL || conf == NULL)
-    {
-        return MICROENCODER_INVALID_PARAM;
-    }
+    return conf != NULL && conf->read_cb != NULL &&
+           (conf->steps == 2 || conf->steps == 4);
+}
 
-    if (*Handle != NULL)
-    {
-        return MICROENCODER_ERR;
-    }
+static void obj_setup(MicroEncoder_Obj_t *obj, const MicroEncoder_Conf_t *conf)
+{
+    memset(obj, 0, sizeof(*obj));
+    obj->conf = *conf;
+    obj->last = conf->read_cb(conf->read_param) & 0x03u;
+}
 
-    *Handle = (MicroEncoder_Handle_t)MicroMem_Alloc(1, sizeof(MicroEncoder_Obj_t));
-    if (*Handle == NULL)
-    {
-        return MICROENCODER_MEMFULL;
-    }
+#if MICROENCODER_USE_MEM
+MicroEncoder_Status_t MicroEncoder_Init(MicroEncoder_Handle_t *Handle, const MicroEncoder_Conf_t *conf)
+{
+    if (Handle == NULL || !conf_valid(conf)) return MICROENCODER_INVALID_PARAM;
+    if (*Handle != NULL) return MICROENCODER_ERR;
 
-    memset(*Handle, 0, sizeof(MicroEncoder_Obj_t));
-    (*Handle)->conf = *conf;
+    MicroEncoder_Obj_t *obj = MicroMem_Alloc(1, sizeof(*obj));
+    if (obj == NULL) return MICROENCODER_MEMFULL;
 
+    obj_setup(obj, conf);
+    *Handle = obj;      /* 初始化完再暴露给中断 */
     return MICROENCODER_OK;
 }
 #else
-MicroEncoder_Status_t MicroEncoder_Init(MicroEncoder_Obj_t *Obj, MicroEncoder_Conf_t *conf)
+MicroEncoder_Status_t MicroEncoder_Init(MicroEncoder_Obj_t *Obj, const MicroEncoder_Conf_t *conf)
 {
-    if (Obj == NULL || conf == NULL)
-    {
-        return MICROENCODER_INVALID_PARAM;
-    }
+    if (Obj == NULL || !conf_valid(conf)) return MICROENCODER_INVALID_PARAM;
 
-    memset(Obj, 0, sizeof(MicroEncoder_Obj_t));
-    Obj->conf = *conf;
-
+    obj_setup(Obj, conf);
     return MICROENCODER_OK;
 }
 #endif
 
 MicroEncoder_Status_t MicroEncoder_Reset(MicroEncoder_Handle_t Handle)
 {
-    if (Handle == NULL)
-    {
-        return MICROENCODER_INVALID_PARAM;
-    }
+    if (Handle == NULL) return MICROENCODER_INVALID_PARAM;
 
-    Handle->up_count   = 0;
-    Handle->down_count = 0;
-    Handle->idle_tick  = 0;
-    Handle->up_done    = Handle->up_event;
-    Handle->down_done  = Handle->down_event;
-
-    return MICROENCODER_OK;
-}
-
-MicroEncoder_Status_t MicroEncoder_SetUp(MicroEncoder_Handle_t Handle)
-{
-    if (Handle == NULL)
-    {
-        return MICROENCODER_INVALID_PARAM;
-    }
-
-    Handle->down_count = 0;
-    Handle->idle_tick  = Handle->conf.timeout;
-
-    if (++Handle->up_count >= Handle->conf.debounce)
-    {
-        Handle->up_count = 0;
-        Handle->up_event++;
-    }
-
-    return MICROENCODER_OK;
-}
-
-MicroEncoder_Status_t MicroEncoder_SetDown(MicroEncoder_Handle_t Handle)
-{
-    if (Handle == NULL)
-    {
-        return MICROENCODER_INVALID_PARAM;
-    }
-
-    Handle->up_count  = 0;
-    Handle->idle_tick = Handle->conf.timeout;
-
-    if (++Handle->down_count >= Handle->conf.debounce)
-    {
-        Handle->down_count = 0;
-        Handle->down_event++;
-    }
-
+    Handle->done = Handle->pos;
     return MICROENCODER_OK;
 }
 
 void MicroEncoder_TickHandler(MicroEncoder_Handle_t Handle)
 {
-    if (Handle == NULL || Handle->conf.timeout == 0)
-    {
-        return;
-    }
+    if (Handle == NULL) return;
 
-    if (Handle->idle_tick > 0 && --Handle->idle_tick == 0)
-    {
-        Handle->up_count   = 0;
-        Handle->down_count = 0;
-    }
+    uint8_t now = Handle->conf.read_cb(Handle->conf.read_param) & 0x03u;
+    if (now == Handle->last) return;
+
+    Handle->acc += s_table[(Handle->last << 2) | now];
+    Handle->last = now;
+
+    bool detent = (now == 3) || (Handle->conf.steps == 2 && now == 0);
+    if (!detent) return;
+
+    int8_t need = (Handle->conf.steps == 4) ? 3 : 1;
+    int8_t dir = 0;
+    if (Handle->acc >= need)       dir = 1;
+    else if (Handle->acc <= -need) dir = -1;
+    Handle->acc = 0;
+
+    if (Handle->conf.reverse) dir = -dir;
+    if (dir > 0)      Handle->pos++;
+    else if (dir < 0) Handle->pos--;
 }
 
 void MicroEncoder_TimerHandler(MicroEncoder_Handle_t Handle)
 {
-    if (Handle == NULL)
-    {
-        return;
-    }
+    if (Handle == NULL) return;
 
-    if (Handle->up_done != Handle->up_event)
-    {
-        Handle->up_done++;
-        if (Handle->conf.up_cb != NULL)
-        {
-            Handle->conf.up_cb(Handle->conf.up_param);
-        }
-        return;
-    }
+    int32_t diff = (int32_t)(Handle->pos - Handle->done);
 
-    if (Handle->down_done != Handle->down_event)
+    if (diff > 0)
     {
-        Handle->down_done++;
-        if (Handle->conf.down_cb != NULL)
-        {
-            Handle->conf.down_cb(Handle->conf.down_param);
-        }
+        Handle->done++;
+        if (Handle->conf.up_cb) Handle->conf.up_cb(Handle->conf.up_param);
+    }
+    else if (diff < 0)
+    {
+        Handle->done--;
+        if (Handle->conf.down_cb) Handle->conf.down_cb(Handle->conf.down_param);
     }
 }
